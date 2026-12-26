@@ -1,0 +1,10 @@
+services:
+  bot:
+    build: .
+    container_name: tg-video-bot
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/app/data          # кэш file_id + cookies.txt
+    # Потолок памяти, чтобы перекодирование не съело весь сервер
+    mem_limit: 450m
