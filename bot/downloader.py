@@ -49,6 +49,7 @@ _TRANSIENT = (
 )
 _IMAGE_EXT = {".jpg", ".jpeg", ".png"}
 _CONVERT_IMAGE_EXT = {".webp", ".heic", ".heif", ".avif"}
+_AUDIO_EXT = {".mp3", ".m4a"}
 _VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
 
 
@@ -83,6 +84,9 @@ class Downloaded:
     items: list[MediaFile]
     page_url: str | None = None  # чистая ссылка на оригинал, без меток отправителя
     thumb: str | None = None  # обложка на CDN (для строки inline-результата)
+    audio: Path | None = None  # музыка фото-поста TikTok
+    audio_title: str | None = None
+    audio_author: str | None = None
 
     @property
     def is_single_video(self) -> bool:
@@ -417,7 +421,8 @@ class Downloader:
         # Имена 001.jpg, 002.mp4 … — сохраняют порядок поста
         cmd = ["gallery-dl", "--quiet", "-f", "{num:>03}.{extension}", "-D", str(tmpdir)]
         if site == "TikTok":
-            cmd += ["-o", "audio=false"]
+            # Музыка приходит отдельным файлом 000.mp3; --Print печатает её название и автора
+            cmd += ["-o", "audio=true", "--Print", "{music[title]}\t{music[authorName]}"]
         elif self._cookies:
             cmd += ["--cookies", self._cookies]
         try:
@@ -427,6 +432,7 @@ class Downloader:
             raise DownloadError(f"{site} слишком долго отвечает, попробуйте позже.", transient=True) from e
 
         items: list[MediaFile] = []
+        audio = None
         for p in sorted(tmpdir.iterdir()):
             ext = p.suffix.lower()
             if ext in _IMAGE_EXT:
@@ -437,6 +443,8 @@ class Downloader:
                                capture_output=True, timeout=60)
                 if jpg.is_file():
                     items.append(MediaFile(jpg, "photo"))
+            elif ext in _AUDIO_EXT:
+                audio = p
             elif ext in _VIDEO_EXT:
                 video = self._ensure_h264(p)
                 if video and video.stat().st_size <= self.max_bytes:
@@ -462,6 +470,9 @@ class Downloader:
             title=f"Пост из {site}",
             items=items,
             page_url=clean_url(_resolve(url)),
+            audio=audio,
+            audio_title=_music_field(proc.stdout, 0),
+            audio_author=_music_field(proc.stdout, 1),
         )
 
     @staticmethod
@@ -525,6 +536,13 @@ def _resolve(url: str) -> str | None:
         return e.geturl()
     except Exception:
         return None
+
+
+def _music_field(stdout: str, idx: int) -> str | None:
+    """Поле из строки «название<TAB>автор» (см. --Print в _gallery)."""
+    parts = (stdout or "").split("\n", 1)[0].split("\t")
+    value = parts[idx].strip() if len(parts) == 2 else ""
+    return value[:64] if value and value != "None" else None
 
 
 def _audio_codec(path: Path) -> str | None:

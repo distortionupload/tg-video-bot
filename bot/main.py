@@ -18,9 +18,11 @@ from aiogram.types import (
     InlineQueryResultCachedVideo,
     InlineQueryResultsButton,
     InputMediaAnimation,
+    InputMediaAudio,
     InputMediaDocument,
     InputMediaPhoto,
     InputMediaVideo,
+    InputRichBlockAudio,
     InputRichBlockPhoto,
     InputRichBlockSlideshow,
     InputRichBlockVideo,
@@ -153,7 +155,7 @@ async def on_link(message: Message, bot: Bot):
         text = error_text(e)
         return await (status.edit_text(text) if status else message.reply(text))
 
-    if item.is_album and len(item.album) > 1:
+    if item.is_rich:
         # Одно сообщение-карусель с перелистыванием (rich message со слайдшоу)
         try:
             await bot.send_rich_message(
@@ -190,19 +192,23 @@ async def _send_albums(message: Message, item: Cached):
                 await message.reply_media_group([_input_media(t, fid) for t, fid in chunk])
 
 
-# В rich message — не больше 50 медиа
-SLIDESHOW_MAX = 50
+# В rich message — не больше 50 медиа, одно место оставляем музыке
+SLIDESHOW_MAX = 49
 
 
 def slideshow(item: Cached) -> InputRichMessage:
-    """Пост целиком одним сообщением: фото и видео листаются свайпом."""
+    """Пост целиком одним сообщением: фото и видео листаются свайпом, под ними музыка."""
     blocks = []
     for t, fid in item.album[:SLIDESHOW_MAX]:
         if t == "photo":
             blocks.append(InputRichBlockPhoto(photo=InputMediaPhoto(media=fid)))
         else:
             blocks.append(InputRichBlockVideo(video=InputMediaVideo(media=fid, supports_streaming=True)))
-    return InputRichMessage(blocks=[InputRichBlockSlideshow(blocks=blocks)])
+    if len(blocks) > 1:
+        blocks = [InputRichBlockSlideshow(blocks=blocks)]
+    if item.audio:
+        blocks.append(InputRichBlockAudio(audio=InputMediaAudio(media=item.audio)))
+    return InputRichMessage(blocks=blocks)
 
 
 # ---------- Inline-режим: @bot <ссылка> в любом чате ----------
@@ -271,11 +277,11 @@ async def on_album_page(callback: CallbackQuery, bot: Bot):
 def cached_result(url: str, item: Cached):
     """Готовый результат для строки inline: превью видео/фото, нажал — отправилось."""
     rid = _rid("c", url)
-    if item.is_album and len(item.album) > 1:
+    if item.is_rich:
         # Карусель одним сообщением со свайпом (rich message со слайдшоу)
         n = len(item.album)
-        title = f"🖼 Отправить карусель ({n} шт.)"
-        desc = "Фото и видео листаются свайпом"
+        title = f"🖼 Отправить карусель ({n} шт.)" if n > 1 else "🖼 Отправить с музыкой"
+        desc = "Фото и видео листаются свайпом" if n > 1 else None
         content = InputRichMessageContent(rich_message=slideshow(item))
         t, fid = item.album[0]
         if t == "photo":  # превью первым фото; фото на телефоне отправляются тапом
@@ -372,7 +378,7 @@ async def on_chosen(chosen: ChosenInlineResult, bot: Bot):
     url = extract_url(chosen.query)
     try:
         item = await media.get(url)
-        if item.is_album and len(item.album) > 1:
+        if item.is_rich:
             # Заглушку «⏳» меняем сразу на карусель со свайпом
             try:
                 await bot.edit_message_text(

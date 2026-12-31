@@ -24,7 +24,7 @@ TG_RETRIES = 3  # попыток загрузки файла в Telegram при 
 @dataclass
 class Cached:
     # "video" | "animation" | "document" — один file_id;
-    # "album" — JSON [{"t": "photo"|"video", "id": file_id}, …];
+    # "album" — JSON [{"t": "photo"|"video"|"audio", "id": file_id}, …];
     # "photos" — старый формат (JSON-список file_id фото), читается для совместимости
     file_id: str
     kind: str
@@ -39,12 +39,24 @@ class Cached:
 
     @property
     def album(self) -> list[tuple[str, str]]:
-        """[(тип, file_id), …] для альбома."""
+        """[(тип, file_id), …] фото и видео альбома (без музыки)."""
         if self.kind == "photos":
             return [("photo", i) for i in json.loads(self.file_id)]
         if self.kind == "album":
-            return [(x["t"], x["id"]) for x in json.loads(self.file_id)]
+            return [(x["t"], x["id"]) for x in json.loads(self.file_id) if x["t"] != "audio"]
         return []
+
+    @property
+    def audio(self) -> str | None:
+        """file_id музыки фото-поста."""
+        if self.kind != "album":
+            return None
+        return next((x["id"] for x in json.loads(self.file_id) if x["t"] == "audio"), None)
+
+    @property
+    def is_rich(self) -> bool:
+        """Нужно сообщение со слайдшоу и/или музыкой, а не просто фото или видео."""
+        return self.is_album and (len(self.album) > 1 or self.audio is not None)
 
 
 def make_ref(key: str) -> str:
@@ -198,7 +210,10 @@ class MediaService:
                 if dl.is_single_video:
                     item = await self._upload_video(dl)
                 else:
-                    album = await self._upload_album(dl.items, dl.page_url)
+                    album, audio = await asyncio.gather(
+                        self._upload_album(dl.items, dl.page_url), self._upload_audio(dl))
+                    if audio:
+                        album.append({"t": "audio", "id": audio})
                     item = Cached(json.dumps(album), "album", dl.title, dl.page_url)
             finally:
                 dl.cleanup()
@@ -295,6 +310,19 @@ class MediaService:
                 t, fid = self._file_id(m)
                 out.append({"t": t, "id": fid})
         return out
+
+    async def _upload_audio(self, dl: Downloaded) -> str | None:
+        """Музыка фото-поста. Не загрузилась — отправим пост без неё."""
+        if not dl.audio:
+            return None
+        try:
+            msg = await tg_retry(lambda: self.bot.send_audio(
+                self.storage_chat_id, FSInputFile(dl.audio), title=dl.audio_title,
+                performer=dl.audio_author, disable_notification=True, request_timeout=120))
+            return msg.audio.file_id
+        except Exception as e:
+            log.warning("music upload failed: %s", e)
+            return None
 
     async def _upload_video(self, dl: Downloaded) -> Cached:
         f = dl.items[0]
