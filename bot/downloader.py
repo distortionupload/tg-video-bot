@@ -22,6 +22,9 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import yt_dlp
 
+from .accounts import Accounts
+from .alerts import alert, clear
+
 log = logging.getLogger(__name__)
 
 URL_RE = re.compile(
@@ -86,15 +89,15 @@ _VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
 
 # Вместо JSON пришла HTML-страница: /accounts/suspended/, /consent/ или проверка аккаунта
 IG_ACCOUNT_BLOCKED = (
-    "Instagram не пускает аккаунт бота (блокировка или проверка), "
-    "а этот пост без входа не открыть."
+    "Instagram сейчас не пускает бота к этому посту. Попробуйте позже."
 )
 
 
 class DownloadError(Exception):
     """Ошибка с понятным пользователю текстом."""
 
-    def __init__(self, text: str, transient: bool = False):
+    def __init__(self, text: str, transient: bool = False, ig_login: bool = False):
+        self.ig_login = ig_login  # Instagram отказал со входом: стоит проверить аккаунт
         super().__init__(text)
         self.transient = transient  # имеет смысл повторить попытку
 
@@ -244,13 +247,14 @@ def _is_transient(msg: str) -> bool:
 
 class Downloader:
     def __init__(self, cookies_file: Path | None, max_file_mb: int, max_parallel: int):
-        self.cookies_file = cookies_file
+        self.accounts = Accounts(cookies_file) if cookies_file else None
+        self._other = threading.local()  # cookies запасного аккаунта на время одного повтора
         self.max_bytes = max_file_mb * 1024 * 1024
         self.sem = asyncio.Semaphore(max_parallel)
 
     @property
     def _cookies(self) -> str | None:
-        return str(self.cookies_file) if self.cookies_file and self.cookies_file.is_file() else None
+        return getattr(self._other, "file", None) or (self.accounts.file() if self.accounts else None)
 
     async def download(self, url: str) -> Downloaded:
         """Скачать с повторами: временные ошибки (403 от CDN TikTok, сеть) обычно
@@ -353,6 +357,29 @@ class Downloader:
     # ---------- маршрутизация ----------
 
     def _download_sync(self, url: str) -> Downloaded:
+        try:
+            r = self._download_once(url)
+        except DownloadError as e:
+            other = self.accounts.failed() if e.ig_login and self.accounts else None
+            if not other:
+                raise
+            log.info("instagram refused %s, trying the other account", url)
+            self._other.file = other
+            try:
+                r = self._download_once(url)
+            except DownloadError as e2:
+                if e2.ig_login:
+                    self.accounts.spare_failed(other)
+                raise
+            finally:
+                self._other.file = None
+        if "/stories/" in url:  # сторис без входа не бывает, значит, вход работает
+            self.accounts.worked()
+        if "youtube.com" in url:
+            clear("yt", "✅ FedKekTok: YouTube снова отдаёт видео.")
+        return r
+
+    def _download_once(self, url: str) -> Downloaded:
         low = url.lower()
         is_tiktok = "tiktok.com" in low
         is_ig = "instagram.com" in low
@@ -435,7 +462,7 @@ class Downloader:
         if not files:
             shutil.rmtree(tmpdir, ignore_errors=True)
             raise DownloadError(
-                f"Видео больше {self.max_bytes // 1024 // 1024} МБ — Telegram не даст его отправить."
+                f"Видео больше {self.max_bytes // 1024 // 1024} МБ, Telegram не даст его отправить."
             )
         path = max(files, key=lambda p: p.stat().st_size)
         if path.stat().st_size > self.max_bytes:
@@ -501,12 +528,13 @@ class Downloader:
             shutil.rmtree(tmpdir, ignore_errors=True)
             if "login" in err.lower():
                 raise DownloadError(
-                    "Instagram требует авторизацию. Владельцу бота нужно обновить cookies (см. README)."
+                    "Instagram сейчас не пускает бота к этому посту. Попробуйте позже.", ig_login=True
                 )
             if site == "Instagram" and "jsondecodeerror" in err.lower():
-                raise DownloadError(IG_ACCOUNT_BLOCKED)
+                raise DownloadError(IG_ACCOUNT_BLOCKED, ig_login=True)
             raise DownloadError(
-                f"Не удалось скачать пост из {site}. Проверьте ссылку.", transient=_is_transient(err)
+                ("Эта сторис уже исчезла или доступна не всем." if "/stories/" in url else
+                 f"Не удалось скачать пост из {site}. Проверьте ссылку: он мог быть удалён или закрыт."), transient=_is_transient(err)
             )
 
         return Downloaded(
@@ -542,31 +570,34 @@ class Downloader:
         msg = str(e).lower()
         if not is_tt_ig(url):
             if "not a bot" in msg:
-                raise DownloadError("YouTube просит бота подтвердить, что он не робот. Попробуйте через несколько минут.") from e
+                alert("yt", "⚠️ FedKekTok: YouTube просит подтвердить «не бот» через все выходы. Shorts пока не скачиваются, "
+                            "обычно это проходит само. Снова напишу, когда заработает или через 6 часов.")
+                raise DownloadError("YouTube сейчас не пускает бота. Попробуйте ещё раз через час.") from e
             if "no video" in msg or "unsupported url" in msg:
                 raise DownloadError("По этой ссылке не нашлось видео.") from e
             if any(x in msg for x in ("private", "login", "log in", "cookies", "registered")):
-                raise DownloadError("Это видео открыто не всем: без входа в аккаунт его не скачать.") from e
+                raise DownloadError("Это видео открывается только после входа в аккаунт, боту оно недоступно.") from e
             if any(x in msg for x in ("unavailable", "deleted", "removed", "not available", "not exist")):
                 raise DownloadError("Это видео удалено или недоступно.") from e
         if "ip address is blocked" in msg or "not available in your" in msg:
-            raise DownloadError("Это видео недоступно в регионе сервера бота.") from e
+            raise DownloadError("Это видео закрыто для страны, где работает бот.") from e
         if "video not available, status code" in msg:
             # TikTok сам отказался отдавать видео (например, 10231): обычно оно
             # ограничено по стране сервера, удалено или скрыто автором
             raise DownloadError(
-                "TikTok не отдаёт это видео: оно удалено, скрыто или недоступно "
-                "в стране сервера бота."
+                "TikTok не отдаёт это видео: оно удалено, скрыто или закрыто для страны, где работает бот."
             ) from e
         if "private" in msg:
-            raise DownloadError("Это приватное видео — скачать его нельзя.") from e
+            raise DownloadError("Это закрытое видео, скачать его нельзя.") from e
         if "[instagram]" in msg and "failed to parse json" in msg:
-            raise DownloadError(IG_ACCOUNT_BLOCKED) from e
+            raise DownloadError(IG_ACCOUNT_BLOCKED, ig_login=True) from e
+        if "instagram" in msg and ("http error 429" in msg or "wait a few minutes" in msg):  # лимит вторым аккаунтом не обходим
+            raise DownloadError("Instagram просит бота подождать. Попробуйте позже.") from e
         if ("login" in msg or "cookies" in msg or "rate-limit" in msg
                 or ("[instagram]" in msg and "no video formats" in msg)):
-            raise DownloadError("Instagram не отдаёт этот пост без входа в аккаунт.") from e
+            raise DownloadError("Instagram не отдал этот пост: он закрыт, удалён или виден не всем.", ig_login=True) from e
         raise DownloadError(
-            "Не удалось скачать видео. Проверьте ссылку.", transient=_is_transient(msg)
+            "Не удалось скачать видео. Проверьте ссылку или попробуйте позже.", transient=_is_transient(msg)
         ) from e
 
 

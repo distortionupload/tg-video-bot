@@ -34,6 +34,7 @@ from aiogram.types import (
 )
 
 from .config import load_config
+from .accounts import STATES, account_id
 from .downloader import SITES, DownloadError, Downloader, extract_url
 from .storage import Cache, Cached, MediaService
 
@@ -45,12 +46,10 @@ router = Router()
 media: MediaService | None = None
 
 HELP = (
-    "Пришлите ссылку на видео или фото из <b>TikTok</b> или <b>Instagram</b> — "
-    "я пришлю его без водяных знаков.\n\n"
-    "Ещё скачиваю короткие вертикальные видео: <b>YouTube Shorts, VK Клипы, Rutube Shorts, Дзен, OK, "
-    "Facebook Reels</b> и <b>Pinterest</b>.\n\n"
-    "<b>В любом чате:</b> наберите <code>@{username} </code> и вставьте ссылку — "
-    "над строкой появится превью, нажмите на него, и оно отправится."
+    "Пришлите ссылку, и я верну видео прямо сюда.\n\n"
+    "<b>Видео и фото:</b> TikTok и Instagram, без водяных знаков.\n"
+    "<b>Короткие видео:</b> YouTube Shorts, VK Клипы, Rutube Shorts, Дзен, OK, Facebook Reels, Pinterest.\n\n"
+    "<b>В чате с друзьями:</b> наберите <code>@{username} </code>, вставьте ссылку и нажмите на появившееся видео."
 )
 
 
@@ -89,7 +88,7 @@ async def channel_id(post: Message):
 async def on_cookies(message: Message, bot: Bot):
     """Админ присылает cookies.txt (формат Netscape) — сохраняем для Instagram."""
     if not message.from_user or message.from_user.id not in cfg.admin_ids:
-        return await message.answer("Пришлите ссылку на TikTok или Instagram Reels.")
+        return await message.answer(f"Пришлите ссылку на короткое видео: {SITES}.")
     doc = message.document
     if doc.file_size and doc.file_size > 1024 * 1024:
         return await message.answer("❌ Файл слишком большой для cookies.txt")
@@ -100,22 +99,13 @@ async def on_cookies(message: Message, bot: Bot):
     except UnicodeDecodeError:
         return await message.answer("❌ Это не текстовый файл cookies.txt")
 
-    has_session = any(
-        ("instagram.com" in line and "\tsessionid\t" in line)
-        for line in text.splitlines()
-    )
-    if not has_session:
+    if not account_id(text):
         return await message.answer(
-            "❌ В файле нет сессии Instagram (cookie <code>sessionid</code>).\n"
-            "Войдите в Instagram в браузере и экспортируйте cookies в формате Netscape "
-            "на странице instagram.com."
+            "❌ В файле нет входа в Instagram.\n"
+            "Войдите в Instagram в браузере и выгрузите cookies в формате Netscape на странице instagram.com."
         )
-    if not text.lstrip().startswith("# "):
-        text = "# Netscape HTTP Cookie File\n" + text
-
-    tmp = cfg.cookies_file.with_suffix(".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(cfg.cookies_file)
+    acc = media.downloader.accounts
+    uid, active = acc.add(text)
     log.info("instagram cookies updated by %s", message.from_user.id)
 
     # Файл с сессией не стоит хранить в переписке
@@ -123,7 +113,48 @@ async def on_cookies(message: Message, bot: Bot):
         await message.delete()
     except Exception:
         pass
-    await message.answer("✅ Cookies Instagram сохранены. Пришлите ссылку на Reels для проверки.")
+    state = await asyncio.to_thread(acc.check, uid)
+    await message.answer(f"Аккаунт …{uid[-3:]} сохранён: {STATES[state]}. " + ("Он рабочий." if active else "Он запасной.") + "\nВсе аккаунты: /cookies")
+
+
+def _cookies_view() -> tuple[str, InlineKeyboardMarkup]:
+    acc = media.downloader.accounts
+    cur = acc.current()
+    ids = ([cur] if cur else []) + acc.spares()
+    text = "<b>Аккаунты Instagram</b>\n\n" + ("\n".join(
+        f"…{u[-3:]}: {'рабочий' if u == cur else 'запасной'}, {STATES[acc.states.get(u, 'unknown')]}" for u in ids) or "Ни одного нет.")
+    text += ("\n\nЕсли вход у рабочего истечёт, возьму запасной сам. Если Instagram его заблокирует, напишу вам и подожду."
+             "\nДобавить или обновить: пришлите файл cookies.txt.")
+    rows = [[InlineKeyboardButton(text=f"Проверить …{u[-3:]}", callback_data=f"ck:test:{u}")]
+            + ([] if u == cur else [InlineKeyboardButton(text="Сделать рабочим", callback_data=f"ck:use:{u}")]) for u in ids]
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(F.chat.type == "private", Command("cookies"))
+async def cmd_cookies(message: Message):
+    if message.from_user.id not in cfg.admin_ids or media is None:
+        return await message.answer(f"Пришлите ссылку на короткое видео: {SITES}.")
+    text, kb = _cookies_view()
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("ck:"))
+async def on_cookies_button(callback: CallbackQuery):
+    if callback.from_user.id not in cfg.admin_ids or media is None:
+        return await callback.answer()
+    _, what, uid = callback.data.split(":")
+    acc = media.downloader.accounts
+    if uid not in [acc.current(), *acc.spares()]:
+        return await callback.answer("Этого аккаунта уже нет.", show_alert=True)
+    state = await asyncio.to_thread(acc.check, uid)
+    if what == "use" and state == "ok":
+        acc.activate(uid)
+    await callback.answer(f"…{uid[-3:]}: {STATES[state]}" + (". Рабочим не сделал" if what == "use" and state != "ok" else ""), show_alert=state != "ok")
+    text, kb = _cookies_view()
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:  # ничего не изменилось
+        pass
 
 
 STATUS_DELAY = 1.0
@@ -282,7 +313,7 @@ def cached_result(url: str, item: Cached):
     if item.is_rich:
         # Карусель одним сообщением со свайпом (rich message со слайдшоу)
         n = len(item.album)
-        title = f"🖼 Отправить карусель ({n} шт.)" if n > 1 else "🖼 Отправить с музыкой"
+        title = f"🖼 Отправить всё: {n} фото и видео" if n > 1 else "🖼 Отправить с музыкой"
         desc = "Фото и видео листаются свайпом" if n > 1 else None
         content = InputRichMessageContent(rich_message=slideshow(item))
         t, fid = item.album[0]
@@ -356,7 +387,7 @@ async def on_inline(query: InlineQuery, bot: Bot):
         results = [
             InlineQueryResultArticle(
                 id=_rid("d", url),
-                title="⏳ Ещё скачивается — нажмите, видео подставится само",
+                title="⏳ Ещё скачивается. Нажмите, видео появится само",
                 description="Или подождите пару секунд и вставьте ссылку заново",
                 input_message_content=InputTextMessageContent(message_text="⏳ Загружаю…"),
                 # Кнопка обязательна: без неё Telegram не даст inline_message_id для редактирования.
