@@ -481,7 +481,8 @@ class Downloader:
             title=info.get("title") or "Видео",
             items=[MediaFile(path, "video", width, height, duration)],
             # webpage_url — уже раскрытый адрес (для vt.tiktok.com — полный), чистим параметры
-            page_url=clean_url(info.get("webpage_url")),
+            # у других сайтов ссылка уже приведена к чистому виду, а номер ролика бывает после «?»
+            page_url=clean_url(info.get("webpage_url")) if is_tt_ig(url) else url,
             thumb=pick_thumb(info),
         )
 
