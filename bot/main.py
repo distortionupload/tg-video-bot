@@ -34,7 +34,7 @@ from aiogram.types import (
 )
 
 from .config import load_config
-from .downloader import DownloadError, Downloader, extract_url
+from .downloader import SITES, DownloadError, Downloader, extract_url
 from .storage import Cache, Cached, MediaService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -47,6 +47,8 @@ media: MediaService | None = None
 HELP = (
     "Пришлите ссылку на видео или фото из <b>TikTok</b> или <b>Instagram</b> — "
     "я пришлю его без водяных знаков.\n\n"
+    "Ещё скачиваю короткие вертикальные видео: <b>YouTube Shorts, VK Клипы, Rutube Shorts, Дзен, OK, "
+    "Facebook Reels</b> и <b>Pinterest</b>.\n\n"
     "<b>В любом чате:</b> наберите <code>@{username} </code> и вставьте ссылку — "
     "над строкой появится превью, нажмите на него, и оно отправится."
 )
@@ -133,7 +135,7 @@ async def on_link(message: Message, bot: Bot):
         return await message.answer("⛔ У вас нет доступа к этому боту.")
     url = extract_url(message.text)
     if not url:
-        return await message.answer("Пришлите ссылку на TikTok или Instagram.")
+        return await message.answer(f"Пришлите ссылку на короткое видео: {SITES}.")
     if media is None:
         return await message.answer("⚙️ Бот не настроен: не задан STORAGE_CHAT_ID.")
 

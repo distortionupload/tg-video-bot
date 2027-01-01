@@ -1,4 +1,4 @@
-"""Скачивание видео и фото из TikTok / Instagram.
+"""Скачивание видео и фото из TikTok / Instagram и коротких вертикальных видео с других сайтов.
 
 * Видео — yt-dlp.
 * Фото-посты TikTok и карусели Instagram (/p/…: фото и видео вперемешку) — gallery-dl.
@@ -7,6 +7,7 @@
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -28,6 +29,32 @@ URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Короткие вертикальные видео других сайтов: (ссылка, к какому виду её привести).
+# Длинные ролики тех же сайтов сюда нарочно не подходят.
+_SITE = r"https?://(?:[a-z0-9-]+\.)*"
+SHORTS = [(re.compile(_SITE + p, re.IGNORECASE), to) for p, to in (
+    (r"youtube\.com/shorts/([\w-]{11})", "https://www.youtube.com/shorts/{}"),
+    (r"(?:vk\.com|vk\.ru|vkvideo\.ru)/[^\s<>\"']*?clip(-?\d+_\d+)", "https://vk.com/clip{}"),
+    (r"rutube\.ru/shorts/([0-9a-f]{32})", "https://rutube.ru/video/{}/"),
+    (r"(?:dzen\.ru|zen\.yandex\.ru)/shorts/([0-9a-f]{20,})", "https://dzen.ru/video/watch/{}"),
+    (r"ok\.ru/clip/(\d+)", "https://ok.ru/video/{}"),
+    (r"facebook\.com/reel/(\d+)", "https://www.facebook.com/reel/{}"),
+    (r"(facebook\.com/share/[rv]/[\w-]+|fb\.watch/[\w-]+)", "https://{}/"),
+    (r"(pin\.it/\w+)", "https://{}"),
+    (r"pinterest\.[a-z.]+/pin/(?:[^\s/]*--)?(\d+)", "https://www.pinterest.com/pin/{}/"),
+)]
+SITES = "TikTok, Instagram, YouTube Shorts, VK Клипы, Rutube Shorts, Дзен, OK, Facebook Reels или Pinterest"
+
+
+def _proxies(url: str) -> list[str | None]:
+    """Через что качать: YT_PROXIES и RU_PROXIES — адреса через запятую, «direct» — напрямую."""
+    if "youtube.com" in url:
+        v = os.getenv("YT_PROXIES")
+    else:
+        v = os.getenv("RU_PROXIES") if re.search(r"//(vk\.com|rutube\.ru|dzen\.ru|ok\.ru)/", url) else None
+    return [None if p.strip() == "direct" else p.strip() for p in (v or "direct").split(",") if p.strip()]
+
+
 # Сначала — форматы БЕЗ водяного знака (у TikTok водяной знак есть только у
 # формата с пометкой "watermarked"), предпочтительно H.264 для совместимости.
 # Для Instagram — лучшее видео + звук со склейкой в mp4.
@@ -39,6 +66,10 @@ FORMAT = (
     "/b[format_note!*=?watermark]"
     "/b"
 )
+
+# Остальные сайты отдают картинку и звук отдельно; выбираем то, что влезет в лимит Telegram
+FORMAT_SHORTS = ("bv*[vcodec~='^(avc|h264)'][filesize_approx<?42M]+ba[ext=m4a]/b[vcodec~='^(avc|h264)'][ext=mp4][filesize_approx<?48M]"
+                 "/bv*[filesize_approx<?42M]+ba/b[filesize_approx<?48M]/b")
 
 # Повторы при временных ошибках: паузы перед 2-й и 3-й попыткой (сек)
 RETRY_DELAYS = (2, 5)
@@ -98,7 +129,14 @@ class Downloaded:
 
 def extract_url(text: str | None) -> str | None:
     m = URL_RE.search(text or "")
-    return m.group(0).rstrip(").,!?") if m else None
+    if m:
+        return m.group(0).rstrip(").,!?")
+    found = [(m.start(), to.format(m.group(1))) for rx, to in SHORTS if (m := rx.search(text or ""))]
+    return min(found)[1] if found else None
+
+
+def is_tt_ig(url: str) -> bool:
+    return bool(URL_RE.match(url))
 
 
 def cache_key(url: str) -> str:
@@ -366,25 +404,28 @@ class Downloader:
         }
         # Instagram: сначала пробуем без cookies (публичные Reels так работают, а
         # авторизованный путь в yt-dlp иногда ломается), с cookies — только если не вышло.
-        attempts = [None]
+        attempts = [{}]
         if "instagram.com" in url.lower() and self._cookies:
-            attempts.append(self._cookies)
+            attempts.append({"cookiefile": self._cookies})
+        if not is_tt_ig(url):
+            opts["format"] = FORMAT_SHORTS
+            attempts = [{"proxy": p} if p else {} for p in _proxies(url)]
 
         info = None
-        for i, cookiefile in enumerate(attempts):
-            run_opts = dict(opts, cookiefile=cookiefile) if cookiefile else opts
+        for i, extra in enumerate(attempts):
+            run_opts = dict(opts, **extra)
             try:
                 with yt_dlp.YoutubeDL(run_opts) as ydl:
                     info = ydl.extract_info(url, download=True)
                 break
             except yt_dlp.utils.DownloadError as e:
-                log.warning("yt-dlp failed (%s, cookies=%s): %s", url, bool(cookiefile), e)
+                log.warning("yt-dlp failed (%s, cookies=%s, attempt %s): %s", url, "cookiefile" in extra, i + 1, e)
                 for p in tmpdir.iterdir():
                     p.unlink(missing_ok=True)
                 if i + 1 < len(attempts):
                     continue
                 shutil.rmtree(tmpdir, ignore_errors=True)
-                self._raise_friendly(e)
+                self._raise_friendly(e, url)
 
         if info and info.get("_type") == "playlist" and info.get("entries"):
             info = next(iter(info["entries"]))
@@ -497,8 +538,17 @@ class Downloader:
         return out if out.is_file() else None
 
     @staticmethod
-    def _raise_friendly(e: Exception):
+    def _raise_friendly(e: Exception, url: str):
         msg = str(e).lower()
+        if not is_tt_ig(url):
+            if "not a bot" in msg:
+                raise DownloadError("YouTube просит бота подтвердить, что он не робот. Попробуйте через несколько минут.") from e
+            if "no video" in msg or "unsupported url" in msg:
+                raise DownloadError("По этой ссылке не нашлось видео.") from e
+            if any(x in msg for x in ("private", "login", "log in", "cookies", "registered")):
+                raise DownloadError("Это видео открыто не всем: без входа в аккаунт его не скачать.") from e
+            if any(x in msg for x in ("unavailable", "deleted", "removed", "not available", "not exist")):
+                raise DownloadError("Это видео удалено или недоступно.") from e
         if "ip address is blocked" in msg or "not available in your" in msg:
             raise DownloadError("Это видео недоступно в регионе сервера бота.") from e
         if "video not available, status code" in msg:
