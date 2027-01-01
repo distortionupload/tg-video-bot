@@ -125,6 +125,9 @@ def clean_url(url: str | None) -> str | None:
     return urlunsplit(("https", host, parts.path, "", ""))
 
 
+# Посты-карусели и сторис: сторис yt-dlp не открывает даже с cookies, а gallery-dl открывает
+_IG_GALLERY = ("/p/", "/stories/")
+
 _TT_ID_RE = re.compile(r"/(?:video|photo)/(\d+)")
 _IG_ID_RE = re.compile(r"/(?:p|reels?|tv)/([A-Za-z0-9_-]+)")
 
@@ -236,7 +239,7 @@ class Downloader:
     async def direct_video(self, url: str) -> DirectVideo | None:
         """Быстрый путь для Reels: узнать прямую ссылку на mp4, не скачивая файл.
         None — если такого формата нет (тогда качаем обычным путём)."""
-        if "instagram.com" not in url.lower() or "/p/" in url.lower():
+        if "instagram.com" not in url.lower() or any(x in url.lower() for x in _IG_GALLERY):
             return None  # /p/ может быть каруселью — её разбирает gallery-dl
         try:
             async with self.sem:
@@ -321,7 +324,7 @@ class Downloader:
         # Пост Instagram (/p/) может быть каруселью фото+видео — gallery-dl берёт всё.
         # Без cookies Instagram не отдаёт посты gallery-dl'у, тогда пробуем yt-dlp.
         gallery_err = None
-        if is_ig and "/p/" in low and self._cookies:
+        if is_ig and any(x in low for x in _IG_GALLERY) and self._cookies:
             try:
                 return self._gallery(url, "Instagram")
             except DownloadError as e:
